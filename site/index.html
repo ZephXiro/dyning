@@ -150,6 +150,9 @@ const LAYERS = [
   { id: "mpts", name: "Dyningsperiod", dir: "mdts", unit: "s",
     edges: [2, 3, 4, 5, 6, 7, 8, 10, 12],
     colors: ["#f3f0fa", "#d3c9ec", "#a596d8", "#7461c0", "#3f7fcf", "#20a8a8", "#4fc35c", "#d6d12f", "#f39226", "#d7301f"] },
+  { id: "wl", name: "Vattenstånd", dir: null, unit: "m",
+    edges: [-1, -0.6, -0.4, -0.2, -0.1, 0.1, 0.2, 0.4, 0.6, 1],
+    colors: ["#08306b", "#2166ac", "#4393c3", "#92c5de", "#d1e5f0", "#f7f7f7", "#fddbc7", "#f4a582", "#d6604d", "#b2182b", "#67001f"] },
   { id: "wind", name: "Vind", dir: "dwi", unit: "m/s",
     edges: [2, 4, 6, 8, 10, 12, 14, 17, 20, 24],
     colors: ["#f2f6f9", "#cfe6f5", "#93c9ec", "#4f9fdc", "#1b9a74", "#74c043", "#e3dc2b", "#f9ad2a", "#f06a1d", "#cf2a22", "#8e0f5e"] },
@@ -159,7 +162,8 @@ let SPOTS = [];
 
 function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [n >> 16 & 255, n >> 8 & 255, n & 255]; }
 function classOf(v, edges) { let c = 0; while (c < edges.length && v >= edges[c]) c++; return c; }
-const fmtNum = v => String(v).replace(".", ",");
+const fmtNum = v => String(v).replace(".", ",").replace("-", "−");
+const fmtSigned = (v, d = 2) => isNaN(v) ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(d).replace(".", ",");
 const H1 = 36e5, D1 = 24 * H1;
 
 // Arkivet (dyning-arkiv). ?arkiv=... byter källa, t.ex. för lokal test.
@@ -189,6 +193,11 @@ function archFile(ms) {
   return archFiles[ms] ||= fetch(ARKIV + runPath(ms, "falt", "bin.gz"))
     .then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(gunzip).catch(() => null);
 }
+function wlFile(ms) {
+  if (!arch.meta.wlSince || ms < Date.parse(arch.meta.wlSince)) return Promise.resolve(null);
+  return (archFiles["wl" + ms] ||= fetch(ARKIV + runPath(ms, arch.meta.wlDir || "vatten", "bin.gz"))
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); }).then(gunzip).catch(() => null));
+}
 function fcFile(ms) {
   return fcFiles[ms] ||= getJSON(ARKIV + runPath(ms, "prognoser", "json")).catch(() => null);
 }
@@ -204,15 +213,16 @@ async function field(id) {
   const key = tlVer + ":" + id;
   return cache[key] ||= (async () => {
     const C = G.nj * G.ni, out = new Uint8Array(NT * C).fill(255);
-    const fi = arch ? arch.meta.order.indexOf(id) : -1, oh = arch ? arch.meta.outcomeHours : 0;
+    const isWl = id === "wl";
+    const fi = arch ? (isWl ? 0 : arch.meta.order.indexOf(id)) : -1, oh = arch ? arch.meta.outcomeHours : 0;
     const need = [...new Set(TL.run.filter((r, k) => TL.src[k] === "a"))];
-    const bufs = Object.fromEntries(await Promise.all(need.map(async r => [r, await archFile(r)])));
-    const fc = TL.fcIdx < NT ? await fcField(id) : null;
+    const bufs = Object.fromEntries(await Promise.all(need.map(async r => [r, await (isWl ? wlFile(r) : archFile(r))])));
+    const fc = TL.fcIdx < NT && meta.fields[id] ? await fcField(id).catch(() => null) : null;
     for (let k = 0; k < NT; k++) {
       if (TL.src[k] === "a") {
         const b = bufs[TL.run[k]]; if (!b || fi < 0) continue;
         out.set(b.subarray((fi * oh + TL.off[k]) * C, (fi * oh + TL.off[k] + 1) * C), k * C);
-      } else if (TL.src[k] === "f") {
+      } else if (TL.src[k] === "f" && fc) {
         out.set(fc.subarray(TL.off[k] * C, (TL.off[k] + 1) * C), k * C);
       }
     }
@@ -221,7 +231,8 @@ async function field(id) {
 }
 function val(arr, id, tt, j, i) {
   const q = arr[(tt * G.nj + j) * G.ni + i];
-  return q === 255 ? NaN : q * meta.fields[id].scale;
+  const f = meta.fields[id];
+  return q === 255 || !f ? NaN : q * f.scale + (f.offset || 0);
 }
 
 // Bygg tidslinjen. start = null -> 7 dygn bakåt från prognosens start + hela prognosen.
@@ -294,7 +305,7 @@ async function drawField() {
   const img = ctx.createImageData(W, H), px = img.data;
   const cls = new Int8Array(W * H).fill(-1);
   const yN = mercY(b.n), yS = mercY(b.s);
-  const scale = meta.fields[layer.id].scale;
+  const scale = meta.fields[layer.id].scale, off = meta.fields[layer.id].offset || 0;
   const base = t * G.nj * G.ni;
   for (let y = 0; y < H; y++) {
     const lat = invMercY(yN + (yS - yN) * (y + 0.5) / H);
@@ -316,7 +327,7 @@ async function drawField() {
       if (q10 !== 255) { w = (1 - tx) * ty; sum += q10 * w; wsum += w; }
       if (q11 !== 255) { w = tx * ty; sum += q11 * w; wsum += w; }
       if (wsum < 0.25) continue;
-      cls[y * W + x] = classOf(sum / wsum * scale, layer.edges);
+      cls[y * W + x] = classOf(sum / wsum * scale + off, layer.edges);
     }
   }
   // färglägg och mörka ner pixlar där klassen byts (konturlinje)
@@ -350,6 +361,7 @@ const ArrowLayer = L.Layer.extend({
     L.DomUtil.setPosition(c, m.containerPointToLayerPoint([0, 0]));
     c.width = size.x * dpr; c.height = size.y * dpr; c.style.width = size.x + "px"; c.style.height = size.y + "px";
     const ctx = c.getContext("2d"); ctx.scale(dpr, dpr);
+    if (!layer.dir) return; // vattenstånd har ingen riktning
     const [dirArr, hArr] = await Promise.all([field(layer.dir), field(layer.id)]);
     const step = 34;
     ctx.strokeStyle = "rgba(20,30,45,.75)"; ctx.fillStyle = ctx.strokeStyle; ctx.lineCap = "round";
@@ -436,14 +448,14 @@ const OLD = [[24, "#1baf7a", "1 dygn innan"], [72, "#eda100", "3 dygn innan"], [
 
 function svgChart({ series, n, X0 = 0, marks = [], dayTicks, W = 336, H = 130 }) {
   const pl = 26, pr = 6, pt = 8, pb = 18;
-  let ymax = 1; series.forEach(s => s.data.forEach(v => { if (!isNaN(v)) ymax = Math.max(ymax, v); }));
-  ymax = Math.ceil(ymax * 2) / 2;
-  const X = k => pl + (W - pl - pr) * k / Math.max(1, n - 1), Y = v => pt + (H - pt - pb) * (1 - v / ymax);
+  let ymax = 1, ymin = 0; series.forEach(s => s.data.forEach(v => { if (!isNaN(v)) { ymax = Math.max(ymax, v); ymin = Math.min(ymin, v); } }));
+  ymax = Math.ceil(ymax * 2) / 2; ymin = Math.floor(ymin * 2) / 2;
+  const X = k => pl + (W - pl - pr) * k / Math.max(1, n - 1), Y = v => pt + (H - pt - pb) * (1 - (v - ymin) / (ymax - ymin));
   const path = (s, from = 0, to = n) => { let d = "", pen = false;
     for (let k = from; k < to; k++) { const v = s[k]; if (isNaN(v)) { pen = false; continue; }
       d += `${pen ? "L" : "M"}${X(k).toFixed(1)},${Y(v).toFixed(1)}`; pen = true; } return d; };
   let g = "";
-  for (let y = 0; y <= ymax + 1e-9; y += ymax > 3 ? 1 : 0.5) g += `<line x1="${pl}" x2="${W - pr}" y1="${Y(y)}" y2="${Y(y)}" stroke="var(--line)"/><text x="${pl - 4}" y="${Y(y) + 3.5}" font-size="10" text-anchor="end" fill="var(--muted)">${fmtNum(y)}</text>`;
+  for (let y = ymin; y <= ymax + 1e-9; y += ymax - ymin > 3 ? 1 : 0.5) g += `<line x1="${pl}" x2="${W - pr}" y1="${Y(y)}" y2="${Y(y)}" stroke="${Math.abs(y) < 1e-9 && ymin < 0 ? "var(--muted)" : "var(--line)"}"/><text x="${pl - 4}" y="${Y(y) + 3.5}" font-size="10" text-anchor="end" fill="var(--muted)">${fmtNum(y)}</text>`;
   (dayTicks || []).forEach(([k, lab]) => g += `<line x1="${X(k)}" x2="${X(k)}" y1="${pt}" y2="${H - pb}" stroke="var(--line)"/><text x="${X(k) + 2}" y="${H - 5}" font-size="10" fill="var(--muted)">${lab}</text>`);
   series.forEach(s => (s.parts || [[0, n, s.dash || ""]]).forEach(([a, b, dash]) => {
     g += `<path d="${path(s.data, a, b)}" fill="none" stroke="${s.color}" stroke-width="${s.w || 1.8}" stroke-dasharray="${dash}" stroke-linejoin="round" stroke-linecap="round"/>`; }));
@@ -456,7 +468,7 @@ function svgChart({ series, n, X0 = 0, marks = [], dayTicks, W = 336, H = 130 })
 async function renderPoint() {
   if (!selected) return;
   const sel = selected, { cell: [j, i] } = sel, box = document.getElementById("point");
-  const ids = ["shts", "mpts", "mdts", "swh", "pp1d", "mwd", "wind", "dwi"];
+  const ids = ["shts", "mpts", "mdts", "swh", "pp1d", "mwd", "wind", "dwi", "wl"];
   const A = Object.fromEntries(await Promise.all(ids.map(async id => [id, await field(id)])));
   if (sel !== selected) return;
   const v = id => val(A[id], id, t, j, i);
@@ -466,10 +478,12 @@ async function renderPoint() {
   let body = "";
   if (sel.tab === "stat" && arch) body = await statBody(sel);
   else {
-    const s1 = [], s2 = [];
-    for (let k = 0; k < NT; k++) { s1.push(val(A.shts, "shts", k, j, i)); s2.push(val(A.swh, "swh", k, j, i)); }
+    const s1 = [], s2 = [], s3 = [];
+    for (let k = 0; k < NT; k++) { s1.push(val(A.shts, "shts", k, j, i)); s2.push(val(A.swh, "swh", k, j, i)); s3.push(val(A.wl, "wl", k, j, i)); }
+    const hasWl = s3.some(x => !isNaN(x));
     const fcI = TL.fcIdx, parts = [[0, Math.min(fcI + 1, NT), ""], [fcI, NT, "4 3"]];
     const series = [{ data: s2, color: "#9aa8b6", w: 1.5, parts }, { data: s1, color: "#0b6bcb", w: 2, parts }];
+    if (hasWl) series.unshift({ data: s3, color: "#9b4dca", w: 1.5, parts });
     let oldKey = "";
     if (sel.spot && fcI > 0) {
       if (sel.showOld) {
@@ -483,6 +497,7 @@ async function renderPoint() {
     const thin = ticks.length > 7 ? ticks.filter((_, n) => n % 2 === 0) : ticks;
     body = svgChart({ series, n: NT, dayTicks: thin, marks: [[TL.nowIdx, "var(--fg)", "2 2", "nu"], [t, "#e2452f"]] }) +
       `<div class="key"><span><i style="border-color:#0b6bcb"></i>Dyning (m)</span><span><i style="border-color:#9aa8b6"></i>Total våghöjd</span>` +
+      (hasWl ? `<span><i style="border-color:#9b4dca"></i>Vattenstånd</span>` : "") +
       (fcI < NT && fcI > 0 ? `<span><i style="border-color:#0b6bcb;border-top-style:dashed"></i>prognos</span>` : "") +
       (sel.spot && sel.showOld && fcI > 0 ? OLD.map(([, c, lab]) => `<span><i style="border-color:${c};border-top-style:dotted"></i>${lab}</span>`).join("") : "") + `</div>` + oldKey;
   }
@@ -492,7 +507,8 @@ async function renderPoint() {
     <div class="now">${missing ? `<span>Data</span><span>saknas för denna timme</span>` : `
       <span>Dyning</span><span><b>${f1(v("shts"))} m</b> · ${f1(v("mpts"))} s · från ${isNaN(v("mdts")) ? "–" : compass(v("mdts"))}</span>
       <span>Total våghöjd</span><span>${f1(v("swh"))} m · toppperiod ${f1(v("pp1d"))} s · från ${isNaN(v("mwd")) ? "–" : compass(v("mwd"))}</span>
-      <span>Vind</span><span>${f1(v("wind"))} m/s från ${isNaN(v("dwi")) ? "–" : compass(v("dwi"))}</span>`}
+      <span>Vind</span><span>${f1(v("wind"))} m/s från ${isNaN(v("dwi")) ? "–" : compass(v("dwi"))}</span>
+      <span>Vattenstånd</span><span>${fmtSigned(v("wl"))} m</span>`}
     </div>${tabs}${body}`;
   box.style.display = "block";
   document.getElementById("map").classList.add("has-point");
@@ -511,10 +527,12 @@ async function statBody(sel) {
   const months = (await Promise.all(keys.map(monthFile))).filter(Boolean);
   stats ||= getJSON(ARKIV + "statistik.json", { cache: "no-cache" }).catch(() => null);
   const st = await stats;
-  const sc = meta.fields.shts.scale, s1 = [], s2 = [], tms = [];
+  const sc = meta.fields.shts.scale, wf = meta.fields.wl, s1 = [], s2 = [], s3 = [], tms = [];
   months.forEach(m => { const m0 = Date.parse(m.start), vals = m.values[sel.spot]; if (!vals) return;
     for (let h = 0; h < m.hours; h++) { const ms = m0 + h * H1; if (ms < start || ms > end) continue;
-      tms.push(ms); s1.push(vals.shts[h] == null ? NaN : vals.shts[h] * sc); s2.push(vals.swh[h] == null ? NaN : vals.swh[h] * sc); } });
+      tms.push(ms); s1.push(vals.shts[h] == null ? NaN : vals.shts[h] * sc); s2.push(vals.swh[h] == null ? NaN : vals.swh[h] * sc);
+      s3.push(!wf || !vals.wl || vals.wl[h] == null ? NaN : vals.wl[h] * wf.scale + wf.offset); } });
+  const wlOk = s3.filter(x => !isNaN(x));
   const per = `<div class="tabs">${[[30, "30 dygn"], [365, "1 år"]].map(([d, l]) => `<button class="chip" data-period="${d}" aria-pressed="${days === d}">${l}</button>`).join("")}</div>`;
   const okN = s1.filter(x => !isNaN(x)).length;
   let html = per;
@@ -524,12 +542,15 @@ async function statBody(sel) {
     tms.forEach((ms, k) => { const d = new Date(ms);
       if (days <= 31 ? (d.getUTCHours() === 0 && d.getUTCDate() % 7 === 1) : (d.getUTCMonth() !== lastM && d.getUTCDate() === 1 && d.getUTCHours() === 0)) ticks.push([k, days <= 31 ? fmtDay.format(d) : d.toLocaleDateString("sv-SE", { month: "short" })]);
       lastM = d.getUTCMonth(); });
-    html += svgChart({ series: [{ data: s2, color: "#9aa8b6", w: 1.2 }, { data: s1, color: "#0b6bcb", w: 1.5 }], n: tms.length, dayTicks: ticks }) +
-      `<div class="key"><span><i style="border-color:#0b6bcb"></i>Dyning (m)</span><span><i style="border-color:#9aa8b6"></i>Total våghöjd</span></div>`;
+    html += svgChart({ series: [...(wlOk.length ? [{ data: s3, color: "#9b4dca", w: 1.2 }] : []), { data: s2, color: "#9aa8b6", w: 1.2 }, { data: s1, color: "#0b6bcb", w: 1.5 }], n: tms.length, dayTicks: ticks }) +
+      `<div class="key"><span><i style="border-color:#0b6bcb"></i>Dyning (m)</span><span><i style="border-color:#9aa8b6"></i>Total våghöjd</span>` +
+      (wlOk.length ? `<span><i style="border-color:#9b4dca"></i>Vattenstånd</span>` : "") + `</div>`;
     const share = (s, lim) => { const ok = s.filter(x => !isNaN(x)); return ok.length ? Math.round(100 * ok.filter(x => x > lim).length / ok.length) + " %" : "–"; };
     html += `<h3>Andel av tiden</h3><table><tr><th></th><th>Dyning</th><th>Total</th></tr>` +
       [0.5, 1, 1.5, 2].map(l => `<tr><td>över ${fmtNum(l)} m</td><td>${share(s1, l)}</td><td>${share(s2, l)}</td></tr>`).join("") + `</table>` +
-      `<div class="note">Baserat på ${okN} timmar (${Math.round(okN / 24)} dygn) i arkivet.</div>`;
+      `<div class="note">Baserat på ${okN} timmar (${Math.round(okN / 24)} dygn) i arkivet.</div>` +
+      (wlOk.length ? `<h3>Vattenstånd</h3><table><tr><td>högst</td><td>${fmtSigned(Math.max(...wlOk))} m</td></tr><tr><td>lägst</td><td>${fmtSigned(Math.min(...wlOk))} m</td></tr><tr><td>medel</td><td>${fmtSigned(wlOk.reduce((a, b) => a + b, 0) / wlOk.length)} m</td></tr></table>` +
+        `<div class="note">Vattenstånd sparas från 3 december (${Math.round(wlOk.length / 24)} dygn hittills).</div>` : "");
   }
   // prognosfel per dygn framåt
   const e = st && st.spots[sel.spot] && st.spots[sel.spot].shts;
@@ -555,7 +576,7 @@ map.on("mousemove", async e => {
   const j = Math.round((G.lat0 - e.latlng.lat) / G.dlat), i = Math.round((e.latlng.lng - G.lon0) / G.dlon);
   const v = (j >= 0 && j < G.nj && i >= 0 && i < G.ni) ? val(arr, layer.id, t, j, i) : NaN;
   if (isNaN(v)) { hoverEl.style.display = "none"; return; }
-  hoverEl.textContent = `${v.toFixed(layer.unit === "m" ? 2 : 1).replace(".", ",")} ${layer.unit}`;
+  hoverEl.textContent = layer.id === "wl" ? `${fmtSigned(v)} m` : `${v.toFixed(layer.unit === "m" ? 2 : 1).replace(".", ",")} ${layer.unit}`;
   hoverEl.style.left = e.containerPoint.x + "px"; hoverEl.style.top = e.containerPoint.y + "px";
   hoverEl.style.display = "block";
 });
@@ -593,7 +614,8 @@ function renderTrack() {
   nm.hidden = TL.nowIdx < 0 || TL.nowIdx >= NT - 1;
   nm.style.left = `calc(8px + (100% - 16px) * ${TL.nowIdx / Math.max(1, NT - 1)})`;
   const labs = []; TL.times.forEach((ms, k) => { if (fmtHour.format(new Date(ms)) === "12:00") labs.push([k, fmtDay.format(new Date(ms))]); });
-  const step = Math.ceil(labs.length / (innerWidth < 600 ? 5 : 9));
+  const fit = Math.max(2, Math.floor(document.getElementById("days").offsetWidth / 62));
+  const step = Math.ceil(labs.length / fit);
   document.getElementById("days").innerHTML = labs.filter((_, n) => n % step === 0)
     .map(([k, l]) => `<span style="left:${pct(k)}">${l}</span>`).join("");
 }

@@ -6,6 +6,8 @@ ungefär 5 dygn framåt.
 
 - `fetch.py` hämtar senaste kompletta modellkörning från [DMI Open Data](https://opendatadocs.dmi.govcloud.dk/Data/Forecast_Data_Wave_Model_WAM)
   och packar ett utsnitt (10–21,5° Ö, 53,8–58° N) till små binärfiler i `site/data/`.
+- `waterlevel.py` hämtar vattenstånd från DMI:s stormflodsmodell DKSS (`dkss_nsbs`). Bara första
+  GRIB-meddelandet i varje fil hämtas (HTTP Range, ~70 kB i stället för ~9 MB) och räknas om till WAM-rutnätet.
 - `site/index.html` är kartan (Leaflet + OpenStreetMap).
 - `.github/workflows/update.yml` kör detta efter varje ny modellkörning och publicerar på GitHub Pages.
 - `archive.py` bygger historiken i [dyning-arkiv](https://github.com/ZephXiro/dyning-arkiv) (körs av arkivrepots eget workflow).

@@ -6,6 +6,7 @@ fortfarande finns i API:t och inte redan är arkiverad sparas:
 
   falt/ÅÅÅÅ/MM/DD/HHz.bin.gz    timme 0–5 av körningen, alla fält, hela utsnittet
                                 (uint8, [fält][timme][rad][kolumn], 255 = land)
+  vatten/ÅÅÅÅ/MM/DD/HHz.bin.gz  vattenstånd (DKSS) timme 0–5, [timme][rad][kolumn]
   punkter/ÅÅÅÅ-MM.json          utfall per plats och timme (timme 0–5 av varje körning)
   prognoser/ÅÅÅÅ/MM/DD/HHz.json hela prognosen (0–132 h) för platserna
   statistik.json                snittfel per plats och prognoslängd, senaste 30 dygnen
@@ -25,10 +26,11 @@ import os
 import numpy as np
 
 import fetch
+import waterlevel
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTCOME_HOURS = 6                    # timme 0–5 av varje körning blir "utfall"
-SPOT_FC_FIELDS = ("shts", "swh", "mpts")  # sparas i prognosfilerna
+SPOT_FC_FIELDS = ("shts", "swh", "mpts", "wl")  # sparas i prognosfilerna
 STAT_FIELDS = ("shts", "swh")
 STAT_DAYS = 30
 ISO = "%Y-%m-%dT%H:%M:%SZ"
@@ -108,9 +110,28 @@ def archive_run(root, run, feats, meta, workers):
     elif meta["grid"] != grid:
         raise SystemExit(f"Rutnätet har ändrats ({meta['grid']} -> {grid}); arkivet behöver ses över")
 
+    if "wl" not in meta["fields"]:
+        meta["fields"]["wl"] = waterlevel.META
+        meta["wlDir"] = "vatten"
+        meta["wlSince"] = iso(run)  # äldre körningar saknar vattenstånd
+        save_json(os.path.join(root, "meta.json"), meta)
+
     cells = {s[0]: s[3] for s in meta["spots"] if s[3]}
     t0 = parse(times[0])
     assert t0 == run, (t0, run)
+
+    # vattenstånd för samma tider (DKSS); misslyckas det arkiveras vågorna ändå
+    try:
+        q["wl"], _ = waterlevel.cube_for_times(times, grid, run=run, workers=workers)
+    except Exception as e:  # noqa: BLE001
+        print(f"  vattenstånd misslyckades: {e}")
+        q["wl"] = np.full_like(q["shts"], 255)
+    pfields = order + ["wl"]
+    if (q["wl"][:OUTCOME_HOURS] != 255).any():
+        wpath = os.path.join(root, "vatten", f"{run:%Y/%m/%d}", f"{run:%H}z.bin.gz")
+        os.makedirs(os.path.dirname(wpath), exist_ok=True)
+        with gzip.GzipFile(wpath, "wb", compresslevel=9, mtime=0) as f:
+            f.write(q["wl"][:OUTCOME_HOURS].tobytes())
 
     # 1) fält för timme 0–5
     path = os.path.join(root, "falt", f"{run:%Y/%m/%d}", f"{run:%H}z.bin.gz")
@@ -125,14 +146,17 @@ def archive_run(root, run, feats, meta, workers):
     nxt = (month_start + dt.timedelta(days=32)).replace(day=1)
     hours = int((nxt - month_start).total_seconds() // 3600)
     mon = load_json(mpath, None) or {
-        "start": iso(month_start), "hours": hours, "fields": order,
-        "values": {n: {k: [None] * hours for k in order} for n in cells},
+        "start": iso(month_start), "hours": hours, "fields": pfields,
+        "values": {n: {k: [None] * hours for k in pfields} for n in cells},
     }
+    mon["fields"] = pfields
     for h in range(OUTCOME_HOURS):
         idx = int((run + dt.timedelta(hours=h) - month_start).total_seconds() // 3600)
         for n, (j, i) in cells.items():
-            vals = mon["values"].setdefault(n, {k: [None] * hours for k in order})
-            for k in order:
+            vals = mon["values"].setdefault(n, {})
+            for k in pfields:
+                vals.setdefault(k, [None] * hours)
+            for k in pfields:
                 v = int(q[k][h, j, i])
                 vals[k][idx] = None if v == 255 else v
     save_json(mpath, mon)

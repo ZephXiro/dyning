@@ -5,6 +5,7 @@
 Utdata (i --out, standard site/data):
   meta.json        rutnät, tider, skalor
   <fält>.bin       uint8, [tid][rad][kolumn], 255 = land/saknas
+  wl.bin           vattenstånd från DKSS (se waterlevel.py), samma format
 """
 import argparse
 import concurrent.futures as cf
@@ -195,13 +196,25 @@ def main():
     for k, q in quantize_cube(cube).items():
         q.tofile(os.path.join(args.out, f"{k}.bin"))
 
+    # vattenstånd från DKSS (samma körningstid om den finns); fel här stoppar inte vågprognosen
+    import waterlevel
+    try:
+        wl, wl_run = waterlevel.cube_for_times(times, grid, run=run, workers=args.workers)
+    except Exception as e:  # noqa: BLE001
+        print(f"Vattenstånd misslyckades: {e}", file=sys.stderr)
+        wl, wl_run = np.full((len(times), grid["nj"], grid["ni"]), 255, np.uint8), None
+    wl.tofile(os.path.join(args.out, "wl.bin"))
+    fm = fields_meta()
+    fm["wl"] = waterlevel.META
+
     meta = {
         "source": "DMI WAM (wam_nsb), DMI Open Data",
         "modelRun": f"{run:%Y-%m-%dT%H:%M:%SZ}",
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "times": times,
         "grid": grid,
-        "fields": fields_meta(),
+        "fields": fm,
+        "waterLevelRun": f"{wl_run:%Y-%m-%dT%H:%M:%SZ}" if wl_run else None,
     }
     with open(os.path.join(args.out, "meta.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False)
